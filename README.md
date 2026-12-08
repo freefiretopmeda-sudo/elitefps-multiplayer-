@@ -2,8 +2,6 @@
 
 WebSocket server for the Arabic first-person game **معركة النخبة**.
 
-## Endpoints
-
 - `GET /health` — JSON health check
 - `wss://<host>` — WebSocket multiplayer endpoint
 
