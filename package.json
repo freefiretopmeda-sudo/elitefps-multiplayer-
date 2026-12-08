@@ -1,0 +1,15 @@
+{
+  "name": "elitefps-multiplayer-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server/multiplayer-server.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "ws": "8.23.1"
+  }
+}
