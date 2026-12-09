@@ -1,15 +1,53 @@
-# Elite Battle Multiplayer Server
+# خادم Multiplayer — معركة النخبة
 
-WebSocket server for the Arabic first-person game **معركة النخبة**.
+هذا خادم غرف WebSocket بسيط ومحدود للاختبار والتطوير. يدعم لاعبين اثنين في الغرفة نفسها، أسماء اللاعبين، مزامنة الوضعية، أحداث الإطلاق/الإصابة/اللوت، وإعادة إشعار مغادرة اللاعب. كما يدعم حسابات المستخدمين والشراء والإدارة داخل الذاكرة فقط.
 
-- `GET /health` — JSON health check
-- `wss://<host>` — WebSocket multiplayer endpoint
-
-The service listens on `0.0.0.0` and reads the port from Render's `PORT` environment variable.
-
-## Local run
+## التشغيل المحلي
 
 ```bash
-npm install
-npm start
+pnpm server
 ```
+
+يفتح الخادم على `http://127.0.0.1:8787`، وفحص الصحة على:
+
+```bash
+pnpm server:health
+```
+
+يمكن ضبط بيانات مدير الخادم عبر البيئة:
+
+```bash
+ADMIN_EMAIL=admin@elitebattle.local ADMIN_PASSWORD=5012 pnpm server
+```
+
+القيم الافتراضية هي `admin@elitebattle.local` و`5012`. لا يرسل الخادم كلمة مرور المدير للعميل ولا يسجلها. الحسابات وكلمات المرور المجزأة والجلسات والمخزون والأحجار الكريمة مخزنة في الذاكرة؛ **كل البيانات تضيع عند إعادة تشغيل الخادم**. هذا التصميم مناسب لـ Render Free ولا يستخدم قاعدة بيانات أو خدمة مدفوعة.
+
+## البروتوكول الأساسي
+
+أرسل أولًا:
+
+```json
+{"type":"join","room":"WAR1","name":"علي"}
+```
+
+ثم يمكن إرسال الوضعية:
+
+```json
+{"type":"pose","x":2,"y":1,"z":-3,"yaw":0.5,"seq":1}
+```
+
+وتظل رسائل `join` و`pose` و`name` و`event` (`shoot` أو `hit` أو `loot_claim`) و`ping` متوافقة مع البروتوكول السابق. يمكن وضع `requestId` في أي طلب حسابي أو `ping`، ويعيده الخادم في الرد.
+
+## الحساب والاقتصاد
+
+- `register {email,password}` ينشئ حسابًا يبدأ بـ`gems=0` ويسجل الدخول فورًا.
+- `login {email,password}` يعيد `auth_ok` مع رمز جلسة عشوائي. كلمات المرور تستخدم `crypto.scrypt` مع salt عشوائي، ولا تحفظ كلمات المرور نفسها.
+- `admin_login {email,password}` يستخدم بيانات البيئة ويعيد جلسة مدير دون كشف كلمة المرور.
+- `admin_grant_gems {email,amount}` يزيد الرصيد؛ المبلغ عدد صحيح موجب وبحد أقصى `100000` لكل طلب.
+- `buy_demon_bomb` يشتري قنبلة شيطان بسعر `100` gem ويزيد المخزون في الذاكرة.
+- `admin_ban {email,reason}` و`admin_unban {email}` يديران الحظر. الحساب المحظور لا يستطيع المصادقة، وتُغلق اتصالاته الحالية.
+- `revive_friend` يحتاج لاعبين مصادقين في الغرفة، ثم يبث الخادم `revive` إلى الغرفة.
+
+الردود المستخدمة هي `auth_ok` و`account` (ضمن الردود التي تعيد الحساب عند الحاجة) و`error` و`purchase` و`revive` و`admin_result`. رموز الجلسات لا تحفظ بصورتها الأصلية داخل الخادم، بل تحفظ كـSHA-256، مع حد بدائي لمحاولات المصادقة وحد للرسائل.
+
+الخادم الحالي محلي ومقيّد بـ`127.0.0.1` عمدًا. لا يمكن لهاتف صديق الاتصال به عبر الإنترنت قبل نشره على جهاز استضافة عام مع WSS و`public/multiplayer/bootstrap.json`.
