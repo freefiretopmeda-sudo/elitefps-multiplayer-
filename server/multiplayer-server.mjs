@@ -1,229 +1,112 @@
 import http from 'node:http'
-import { createHash, randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto'
-import { promisify } from 'node:util'
+import { randomUUID } from 'node:crypto'
 import { WebSocketServer } from 'ws'
 
-const scrypt = promisify(scryptCallback)
 const PORT = Number(process.env.PORT ?? 8787)
 const HOST = process.env.HOST ?? '127.0.0.1'
-const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL ?? 'admin@elitebattle.local').trim().toLowerCase()
-const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD ?? '5012')
 const MAX_PLAYERS = 2
-const MAX_PAYLOAD = 4096
-const MAX_GRANT = 100_000
-const DEMON_BOMB_PRICE = 100
+const PROTOCOL = 2
+const ARENA = 31.55
 const ROOM_RE = /^[A-Z0-9]{4,12}$/
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/
 const NAME_RE = /^[\p{L}\p{N}_ -]{1,18}$/u
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 const rooms = new Map()
-const accounts = new Map()
-const sessions = new Map()
-const loginAttempts = new Map()
-const sockets = new Set()
-
-const json = (socket, message) => {
-  if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(message))
-}
-const withRequestId = (message, requestId) => requestId === undefined ? message : { ...message, requestId }
-const reply = (socket, message, requestId) => json(socket, withRequestId(message, requestId))
-const error = (socket, code, requestId, extra = {}) => reply(socket, { type: 'error', code, ...extra }, requestId)
-const safeName = value => {
-  const name = String(value ?? '').trim().slice(0, 18)
-  return NAME_RE.test(name) ? name : 'جندي'
-}
+const finite = value => typeof value === 'number' && Number.isFinite(value)
+const inArena = (x, y, z) => finite(x) && finite(y) && finite(z) && Math.abs(x) <= ARENA && Math.abs(z) <= ARENA && y >= -10 && y <= 30
+const json = (socket, message) => { if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(message)) }
+const error = (socket, code) => json(socket, { type: 'error', code, protocol: PROTOCOL })
+const safeName = value => { const name = String(value ?? '').trim().slice(0, 18); return NAME_RE.test(name) ? name : 'جندي' }
 const safeRoom = value => String(value ?? '').trim().toUpperCase().slice(0, 12)
-const normalizeEmail = value => String(value ?? '').trim().toLowerCase()
-const publicAccount = account => ({ email: account.email, gems: account.gems, inventory: { demon_bomb: account.demonBomb } })
-const hashToken = token => createHash('sha256').update(token).digest('hex')
-const constantTimeStringEqual = (a, b) => {
-  const left = Buffer.from(String(a))
-  const right = Buffer.from(String(b))
-  return left.length === right.length && timingSafeEqual(left, right)
-}
-const validPassword = value => typeof value === 'string' && value.length >= 4 && value.length <= 256
-const validEmail = email => email.length <= 254 && EMAIL_RE.test(email)
+const safeId = value => typeof value === 'string' && ID_RE.test(value)
+const publicPlayer = p => ({ id: p.id, name: p.name, x: p.x, y: p.y, z: p.z, yaw: p.yaw, seq: p.seq, down: p.down, revision: p.revision })
+const publicEnemy = e => ({ id: e.id, x: e.x, y: e.y, z: e.z, health: e.health, maxHealth: e.maxHealth, dead: e.dead, revision: e.revision })
+const publicLoot = l => ({ id: l.id, x: l.x, y: l.y, z: l.z, kind: l.kind, claimed: l.claimed, claimedBy: l.claimedBy ?? null, revision: l.revision })
+const roomState = room => ({ type: 'room_state', protocol: PROTOCOL, room: room.code, world_seed: room.worldSeed, revision: room.revision, players: [...room.players.values()].map(publicPlayer), enemies: [...room.enemies.values()].map(publicEnemy), loot: [...room.loot.values()].map(publicLoot) })
+function broadcast(room, message, except) { for (const player of room.players.values()) if (player.socket !== except) json(player.socket, message) }
+function bump(room) { room.revision += 1; return room.revision }
+function rate(player, key, limit, windowMs = 1000) { const now = Date.now(); const state = player.rates[key] ?? { at: now, count: 0 }; if (now - state.at >= windowMs) { state.at = now; state.count = 0 } state.count += 1; player.rates[key] = state; return state.count <= limit }
+function sequence(player, key, value) { if (!Number.isInteger(value) || value < 0 || value <= (player.sequences[key] ?? -1)) return false; player.sequences[key] = value; return true }
+function leave(socket) { const room = socket.room; if (!room) return; room.players.delete(socket.playerId); broadcast(room, { type: 'player_left', id: socket.playerId, protocol: PROTOCOL }); if (room.players.size === 0) rooms.delete(room.code); socket.room = undefined; socket.playerId = undefined }
+function numericPosition(msg) { return [Number(msg.x), Number(msg.y), Number(msg.z)] }
+function getPayload(msg) { return msg.data && typeof msg.data === 'object' ? msg.data : msg }
 
-async function hashPassword(password) {
-  const salt = randomBytes(16)
-  const derived = await scrypt(password, salt, 64)
-  return { salt: salt.toString('hex'), hash: Buffer.from(derived).toString('hex') }
-}
-async function verifyPassword(password, account) {
-  const derived = await scrypt(password, Buffer.from(account.salt, 'hex'), 64)
-  const expected = Buffer.from(account.hash, 'hex')
-  return expected.length === derived.length && timingSafeEqual(expected, derived)
-}
-function limited(key) {
-  const now = Date.now()
-  const current = loginAttempts.get(key)
-  if (!current || now - current.started >= 60_000) {
-    loginAttempts.set(key, { started: now, count: 1 })
-    return false
-  }
-  current.count += 1
-  return current.count > 5
-}
-function issueSession(socket, email, role = 'user') {
-  const token = randomBytes(32).toString('base64url')
-  sessions.set(hashToken(token), { email, role, socket })
-  socket.session = { email, role, tokenHash: hashToken(token) }
-  if (role === 'user') socket.accountEmail = email
-  return token
-}
-function getSession(socket) {
-  if (!socket.session) return null
-  const session = sessions.get(socket.session.tokenHash)
-  if (!session || session.socket !== socket) return null
-  if (session.role === 'user' && accounts.get(session.email)?.banned) return null
-  return session
-}
-function roomState(room) {
-  return {
-    type: 'room_state',
-    room: room.code,
-    players: [...room.players.values()].map(p => ({ id: p.id, name: p.name, x: p.x, y: p.y, z: p.z, yaw: p.yaw, seq: p.seq })),
-  }
-}
-function broadcast(room, message, except) {
-  for (const player of room.players.values()) if (player.socket !== except) json(player.socket, message)
-}
-function leave(socket) {
-  const room = socket.room
-  if (room) {
-    room.players.delete(socket.playerId)
-    broadcast(room, { type: 'player_left', id: socket.playerId })
-    if (room.players.size === 0) rooms.delete(room.code)
-    socket.room = undefined
-    socket.playerId = undefined
-  }
-  if (socket.session) sessions.delete(socket.session.tokenHash)
-  sockets.delete(socket)
-}
-function closeBanned(email) {
-  for (const socket of sockets) {
-    if (socket.accountEmail === email) socket.close(4003, 'banned')
-  }
-}
-
-const server = http.createServer((req, res) => {
-  if (req.url === '/health') {
-    res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ ok: true, service: 'elitefps-multiplayer', rooms: rooms.size }))
-    return
-  }
-  res.writeHead(404); res.end('Not found')
-})
-const wss = new WebSocketServer({ server, maxPayload: MAX_PAYLOAD })
+const server = http.createServer((req, res) => { if (req.url === '/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, service: 'elitefps-multiplayer', protocol: PROTOCOL, rooms: rooms.size })); return } res.writeHead(404); res.end('Not found') })
+const wss = new WebSocketServer({ server, maxPayload: 4096 })
 wss.on('connection', socket => {
-  sockets.add(socket)
-  socket.messageWindow = { started: Date.now(), count: 0 }
-  socket.on('message', async raw => {
-    const now = Date.now()
-    if (now - socket.messageWindow.started >= 10_000) socket.messageWindow = { started: now, count: 0 }
-    if (++socket.messageWindow.count > 120) return error(socket, 'rate_limited')
-    let msg
-    try { msg = JSON.parse(raw.toString()) } catch { return error(socket, 'bad_json') }
-    if (!msg || typeof msg.type !== 'string') return error(socket, 'bad_message', msg?.requestId)
-    const requestId = msg.requestId
-
-    if (msg.type === 'register') {
-      const email = normalizeEmail(msg.email)
-      if (!validEmail(email) || !validPassword(msg.password)) return error(socket, 'invalid_credentials', requestId)
-      if (email === ADMIN_EMAIL || accounts.has(email)) return error(socket, 'account_exists', requestId)
-      const credentials = await hashPassword(msg.password)
-      accounts.set(email, { email, ...credentials, gems: 0, demonBomb: 0, banned: false, banReason: null })
-      const account = accounts.get(email)
-      const token = issueSession(socket, email)
-      return reply(socket, { type: 'auth_ok', token, account: publicAccount(account) }, requestId)
-    }
-    if (msg.type === 'login' || msg.type === 'admin_login') {
-      const email = normalizeEmail(msg.email)
-      const key = `${socket._socket?.remoteAddress ?? 'unknown'}:${email}`
-      if (limited(key)) return error(socket, 'rate_limited', requestId)
-      if (!validEmail(email) || !validPassword(msg.password)) return error(socket, 'invalid_credentials', requestId)
-      if (msg.type === 'admin_login') {
-        if (email !== ADMIN_EMAIL || !constantTimeStringEqual(msg.password, ADMIN_PASSWORD)) return error(socket, 'invalid_credentials', requestId)
-        const token = issueSession(socket, email, 'admin')
-        return reply(socket, { type: 'auth_ok', token, account: { email, role: 'admin' } }, requestId)
-      }
-      const account = accounts.get(email)
-      if (!account || account.banned || !(await verifyPassword(msg.password, account))) return error(socket, 'invalid_credentials', requestId)
-      const token = issueSession(socket, email)
-      return reply(socket, { type: 'auth_ok', token, account: publicAccount(account) }, requestId)
-    }
-    if (msg.type === 'admin_grant_gems' || msg.type === 'admin_ban' || msg.type === 'admin_unban') {
-      const session = getSession(socket)
-      if (!session || session.role !== 'admin') return error(socket, 'admin_required', requestId)
-      if (msg.type === 'admin_grant_gems') {
-        const email = normalizeEmail(msg.email); const amount = Number(msg.amount); const account = accounts.get(email)
-        if (!account || !Number.isInteger(amount) || amount <= 0 || amount > MAX_GRANT) return error(socket, 'invalid_grant', requestId)
-        account.gems += amount
-        return reply(socket, { type: 'admin_result', action: 'grant_gems', account: publicAccount(account) }, requestId)
-      }
-      const email = normalizeEmail(msg.email); const account = accounts.get(email)
-      if (!account || email === ADMIN_EMAIL) return error(socket, 'account_not_found', requestId)
-      if (msg.type === 'admin_ban') {
-        account.banned = true; account.banReason = String(msg.reason ?? '').slice(0, 200)
-        closeBanned(email)
-        return reply(socket, { type: 'admin_result', action: 'ban', email, reason: account.banReason }, requestId)
-      }
-      account.banned = false; account.banReason = null
-      return reply(socket, { type: 'admin_result', action: 'unban', email }, requestId)
-    }
-    if (msg.type === 'buy_demon_bomb') {
-      const session = getSession(socket); const account = session?.role === 'user' ? accounts.get(session.email) : null
-      if (!account) return error(socket, 'auth_required', requestId)
-      if (account.gems < DEMON_BOMB_PRICE) return error(socket, 'insufficient_gems', requestId)
-      account.gems -= DEMON_BOMB_PRICE; account.demonBomb += 1
-      return reply(socket, { type: 'purchase', item: 'demon_bomb', price: DEMON_BOMB_PRICE, account: publicAccount(account) }, requestId)
-    }
-    if (msg.type === 'revive_friend') {
-      const session = getSession(socket)
-      if (!session || session.role !== 'user') return error(socket, 'auth_required', requestId)
-      if (!socket.room) return error(socket, 'join_first', requestId)
-      const authenticated = [...socket.room.players.values()].filter(p => getSession(p.socket)?.role === 'user')
-      if (authenticated.length < 2) return error(socket, 'friend_required', requestId)
-      broadcast(socket.room, { type: 'revive', id: socket.playerId, by: session.email })
-      return reply(socket, { type: 'revive', ok: true }, requestId)
-    }
-
+  socket.on('message', raw => {
+    let msg; try { msg = JSON.parse(raw.toString()) } catch { return error(socket, 'bad_json') }
+    if (!msg || typeof msg.type !== 'string') return error(socket, 'bad_message')
     if (msg.type === 'join') {
-      if (socket.room) return error(socket, 'already_joined', requestId)
-      if (socket.accountEmail && !getSession(socket)) return error(socket, 'banned', requestId)
-      const code = safeRoom(msg.room)
-      if (!ROOM_RE.test(code)) return error(socket, 'bad_room', requestId)
+      if (socket.room) return error(socket, 'already_joined')
+      const code = safeRoom(msg.room); if (!ROOM_RE.test(code)) return error(socket, 'bad_room')
       let room = rooms.get(code)
-      if (!room) { room = { code, players: new Map() }; rooms.set(code, room) }
-      if (room.players.size >= MAX_PLAYERS) return error(socket, 'room_full', requestId)
-      const id = randomUUID().slice(0, 8)
-      const player = { id, name: safeName(msg.name), socket, x: 0, y: 0, z: 0, yaw: 0, seq: 0, lastPose: 0 }
-      room.players.set(id, player); socket.room = room; socket.playerId = id
-      json(socket, { type: 'welcome', protocol: 1, id, room: code, seat: room.players.size, maxPlayers: MAX_PLAYERS, players: [...room.players.values()].filter(p => p.id !== id).map(p => ({ id: p.id, name: p.name, x: p.x, y: p.y, z: p.z, yaw: p.yaw, seq: p.seq })) })
-      broadcast(room, { type: 'player_joined', player: { id, name: player.name, x: 0, y: 0, z: 0, yaw: 0, seq: 0 } }, socket)
-      return
+      if (!room) room = { code, worldSeed: finite(Number(msg.world_seed)) ? Number(msg.world_seed) : (typeof msg.world_seed === 'string' ? msg.world_seed.slice(0, 80) : null), players: new Map(), enemies: new Map(), loot: new Map(), revision: 0 }
+      if (room.players.size >= MAX_PLAYERS) return error(socket, 'room_full')
+      if (room.worldSeed === null && msg.world_seed !== undefined) room.worldSeed = typeof msg.world_seed === 'string' ? msg.world_seed.slice(0, 80) : Number(msg.world_seed)
+      rooms.set(code, room)
+      const id = randomUUID().slice(0, 8); const player = { id, name: safeName(msg.name), socket, x: 0, y: 0, z: 0, yaw: 0, seq: 0, revision: 0, down: false, downAt: 0, rates: {}, sequences: {} }
+      room.players.set(id, player); socket.room = room; socket.playerId = id; bump(room)
+      json(socket, { type: 'welcome', protocol: PROTOCOL, id, room: code, seat: room.players.size, maxPlayers: MAX_PLAYERS, players: [...room.players.values()].filter(p => p.id !== id).map(publicPlayer) })
+      json(socket, roomState(room)); broadcast(room, { type: 'player_joined', protocol: PROTOCOL, player: publicPlayer(player) }, socket); return
     }
-    if (!socket.room) return error(socket, 'join_first', requestId)
-    const player = socket.room.players.get(socket.playerId)
-    if (!player) return
+    if (!socket.room) return error(socket, 'join_first')
+    const room = socket.room; const player = room.players.get(socket.playerId); if (!player || player.socket !== socket) return error(socket, 'not_member')
     if (msg.type === 'pose') {
-      const poseNow = Date.now()
-      if (poseNow - player.lastPose < 20) return
-      const x = Number(msg.x), y = Number(msg.y), z = Number(msg.z), yaw = Number(msg.yaw)
-      if (![x, y, z, yaw].every(Number.isFinite) || Math.abs(x) > 31.55 || Math.abs(z) > 31.55) return error(socket, 'pose_rejected', requestId)
-      player.lastPose = poseNow; player.seq = Number.isInteger(msg.seq) ? msg.seq : player.seq + 1
-      player.x = x; player.y = y; player.z = z; player.yaw = yaw
-      broadcast(socket.room, { type: 'pose', id: player.id, name: player.name, x, y, z, yaw, seq: player.seq }, socket)
-      return
+      if (!rate(player, 'pose', 30)) return error(socket, 'rate_limited')
+      const [x, y, z] = numericPosition(msg); const yaw = Number(msg.yaw)
+      if (!inArena(x, y, z) || !finite(yaw) || Math.abs(yaw) > Math.PI * 100 || !sequence(player, 'pose', msg.seq)) return error(socket, 'pose_rejected')
+      player.x = x; player.y = y; player.z = z; player.yaw = yaw; player.seq = msg.seq; player.revision += 1
+      broadcast(room, { type: 'pose', protocol: PROTOCOL, id: player.id, name: player.name, x, y, z, yaw, seq: player.seq, revision: player.revision }, socket); return
     }
-    if (msg.type === 'name') {
-      player.name = safeName(msg.name); broadcast(socket.room, { type: 'name', id: player.id, name: player.name }, socket); return
-    }
-    if (msg.type === 'event' && ['shoot', 'hit', 'loot_claim'].includes(msg.event)) {
-      broadcast(socket.room, { type: 'event', id: player.id, event: msg.event, data: msg.data ?? null }, socket); return
-    }
-    if (msg.type === 'ping') return reply(socket, { type: 'pong', at: msg.at }, requestId)
-    error(socket, 'unknown_type', requestId)
+    if (msg.type === 'name') { player.name = safeName(msg.name); player.revision += 1; broadcast(room, { type: 'name', protocol: PROTOCOL, id: player.id, name: player.name, revision: player.revision }, socket); return }
+    if (msg.type === 'ping') return json(socket, { type: 'pong', protocol: PROTOCOL, at: msg.at })
+    if (msg.type === 'event') { const event = msg.event; if (!['shoot', 'hit', 'loot_claim'].includes(event)) return error(socket, 'unknown_event'); return handleEvent(socket, player, room, { ...getPayload(msg), type: event, seq: msg.seq }) }
+    return handleEvent(socket, player, room, msg)
   })
   socket.on('close', () => leave(socket))
 })
-server.listen(PORT, HOST, () => console.log(`elitefps multiplayer listening on http://${HOST}:${PORT}`))
+
+function handleEvent(socket, player, room, msg) {
+  const type = msg.type; const payload = getPayload(msg)
+  const limits = { shared_state: 10, enemy_spawn: 10, enemy_pose: 30, enemy_hit: 20, loot_spawn: 10, loot_claim: 10, player_down: 5, revive_friend: 5, shoot: 20, hit: 20 }
+  if (limits[type] && !rate(player, type, limits[type])) return error(socket, 'rate_limited')
+  if (type === 'shared_state') { if (!sequence(player, 'shared_state', msg.seq)) return error(socket, 'sequence_rejected'); broadcast(room, { type: 'shared_state', protocol: PROTOCOL, from: player.id, revision: bump(room), data: payload }, socket); return }
+  if (type === 'enemy_spawn') {
+    if (!safeId(payload.id) || room.enemies.has(payload.id) || !inArena(Number(payload.x), Number(payload.y), Number(payload.z))) return error(socket, 'enemy_rejected')
+    const maxHealth = Number(payload.maxHealth ?? payload.health ?? 100); if (!finite(maxHealth) || maxHealth <= 0 || maxHealth > 10000) return error(socket, 'enemy_rejected')
+    const enemy = { id: payload.id, x: Number(payload.x), y: Number(payload.y), z: Number(payload.z), maxHealth, health: maxHealth, dead: false, revision: 1 }; room.enemies.set(enemy.id, enemy); const revision = bump(room); broadcast(room, { type: 'enemy_spawn', protocol: PROTOCOL, enemy: publicEnemy(enemy), revision }, socket); return
+  }
+  if (type === 'enemy_pose') {
+    const enemy = room.enemies.get(payload.id); const revision = Number(payload.revision); if (!enemy || enemy.dead || !inArena(Number(payload.x), Number(payload.y), Number(payload.z)) || !Number.isInteger(revision) || revision <= enemy.revision) return error(socket, 'enemy_pose_rejected')
+    enemy.x = Number(payload.x); enemy.y = Number(payload.y); enemy.z = Number(payload.z); enemy.revision = revision; broadcast(room, { type: 'enemy_pose', protocol: PROTOCOL, enemy: publicEnemy(enemy) }, socket); return
+  }
+  if (type === 'enemy_hit' || type === 'hit') {
+    const enemy = room.enemies.get(payload.enemy_id ?? payload.id); const damage = Number(payload.damage); if (!enemy || enemy.dead || !finite(damage) || damage <= 0 || damage > 100) return error(socket, 'hit_rejected')
+    const dx = player.x - enemy.x, dy = player.y - enemy.y, dz = player.z - enemy.z; const distance = Math.hypot(dx, dy, dz); if (distance > 8) return error(socket, 'hit_rejected')
+    enemy.health = Math.max(0, enemy.health - damage); enemy.revision += 1; const revision = bump(room)
+    if (enemy.health === 0) { enemy.dead = true; broadcast(room, { type: 'enemy_dead', protocol: PROTOCOL, enemy_id: enemy.id, by: player.id, revision }, socket) } else broadcast(room, { type: 'enemy_hit', protocol: PROTOCOL, enemy: publicEnemy(enemy), by: player.id, revision }, socket)
+    return
+  }
+  if (type === 'loot_spawn') {
+    if (!safeId(payload.id) || room.loot.has(payload.id) || !inArena(Number(payload.x), Number(payload.y), Number(payload.z))) return error(socket, 'loot_rejected')
+    const loot = { id: payload.id, x: Number(payload.x), y: Number(payload.y), z: Number(payload.z), kind: String(payload.kind ?? 'unknown').slice(0, 32), claimed: false, revision: 1 }; room.loot.set(loot.id, loot); const revision = bump(room); broadcast(room, { type: 'loot_spawn', protocol: PROTOCOL, loot: publicLoot(loot), revision }, socket); return
+  }
+  if (type === 'loot_claim') {
+    const loot = room.loot.get(payload.loot_id ?? payload.id); if (!loot) return error(socket, 'loot_not_found')
+    if (loot.claimed) return json(socket, { type: 'loot_claim', protocol: PROTOCOL, loot_id: loot.id, claimed: true, claimedBy: loot.claimedBy, revision: loot.revision, idempotent: true })
+    const dx = player.x - loot.x, dy = player.y - loot.y, dz = player.z - loot.z; if (Math.hypot(dx, dy, dz) > 5) return error(socket, 'loot_too_far')
+    loot.claimed = true; loot.claimedBy = player.id; loot.revision += 1; const revision = bump(room); broadcast(room, { type: 'loot_claim', protocol: PROTOCOL, loot_id: loot.id, claimed: true, claimedBy: player.id, revision }, socket); return
+  }
+  if (type === 'player_down') {
+    if (payload.id !== player.id || !Number.isInteger(Number(payload.revision)) || Number(payload.revision) <= player.revision || player.down) return error(socket, 'down_rejected')
+    player.down = true; player.downAt = Date.now(); player.revision = Number(payload.revision); const revision = bump(room); broadcast(room, { type: 'player_down', protocol: PROTOCOL, id: player.id, revision: player.revision, room_revision: revision }); return
+  }
+  if (type === 'revive_friend') {
+    const target = room.players.get(payload.id ?? payload.target_id); if (!target || target === player || !target.down || Date.now() - target.downAt > 15000 || !Number.isInteger(Number(payload.revision)) || Number(payload.revision) <= target.revision) return error(socket, 'revive_rejected')
+    target.down = false; target.downAt = 0; target.revision = Number(payload.revision); const revision = bump(room); broadcast(room, { type: 'revive', protocol: PROTOCOL, id: target.id, revivedBy: player.id, revision: target.revision, room_revision: revision }); return
+  }
+  if (type === 'revive') return error(socket, 'revive_server_only')
+  return error(socket, 'unknown_type')
+}
+
+server.listen(PORT, HOST, () => console.log(`elitefps multiplayer listening on http://${HOST}:${PORT} protocol=${PROTOCOL}`))
